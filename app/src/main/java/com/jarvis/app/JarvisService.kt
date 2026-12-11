@@ -1,22 +1,26 @@
 package com.jarvis.app
 
-import ai.picovoice.porcupine.Porcupine
-import ai.picovoice.porcupine.PorcupineManager
-import ai.picovoice.porcupine.PorcupineManagerCallback
 import android.app.*
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.PixelFormat
+import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.provider.Settings
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
 import android.view.WindowManager
-import android.widget.Toast
+import java.util.Locale
 
 class JarvisService : Service() {
-    private var porcupine: PorcupineManager? = null
     private val handler = Handler(Looper.getMainLooper())
+    private var recognizer: SpeechRecognizer? = null
+    private var running = false
+    private var overlayShowing = false
+    private val words = listOf("jarvis", "jarves", "iarvis", "já vis", "hey jarvis")
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -32,27 +36,54 @@ class JarvisService : Service() {
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .build()
         startForeground(1, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
-        startWakeWord()
+        if (!running) {
+            running = true
+            startListening()
+        }
         return START_STICKY
     }
 
-    private fun startWakeWord() {
-        if (porcupine != null) return
-        val key = getSharedPreferences("jarvis", MODE_PRIVATE).getString("key", "") ?: ""
-        try {
-            porcupine = PorcupineManager.Builder()
-                .setAccessKey(key)
-                .setKeyword(Porcupine.BuiltInKeyword.JARVIS)
-                .build(applicationContext, PorcupineManagerCallback { handler.post { showOverlay() } })
-            porcupine?.start()
-        } catch (e: Exception) {
-            Toast.makeText(this, "Erro: ${e.message}", Toast.LENGTH_LONG).show()
-            stopSelf()
+    private fun startListening() {
+        if (!running) return
+        if (!SpeechRecognizer.isRecognitionAvailable(this)) return
+        recognizer?.destroy()
+        recognizer = SpeechRecognizer.createSpeechRecognizer(this).apply {
+            setRecognitionListener(object : RecognitionListener {
+                override fun onResults(results: Bundle?) { check(results); restart() }
+                override fun onPartialResults(partialResults: Bundle?) { check(partialResults) }
+                override fun onError(error: Int) { restart() }
+                override fun onReadyForSpeech(params: Bundle?) {}
+                override fun onBeginningOfSpeech() {}
+                override fun onRmsChanged(rmsdB: Float) {}
+                override fun onBufferReceived(buffer: ByteArray?) {}
+                override fun onEndOfSpeech() {}
+                override fun onEvent(eventType: Int, params: Bundle?) {}
+            })
         }
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, "pt-BR")
+            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+        }
+        recognizer?.startListening(intent)
+    }
+
+    private fun restart() {
+        handler.postDelayed({ startListening() }, 500)
+    }
+
+    private fun check(b: Bundle?) {
+        val list = b?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION) ?: return
+        val heard = list.any { text ->
+            val t = text.lowercase(Locale.ROOT)
+            words.any { t.contains(it) }
+        }
+        if (heard) showOverlay()
     }
 
     private fun showOverlay() {
-        if (!Settings.canDrawOverlays(this)) return
+        if (overlayShowing || !Settings.canDrawOverlays(this)) return
+        overlayShowing = true
         val wm = getSystemService(WindowManager::class.java)
         val view = PulseView(this)
         val params = WindowManager.LayoutParams(
@@ -68,13 +99,14 @@ class JarvisService : Service() {
         handler.postDelayed({
             view.stop()
             try { wm.removeView(view) } catch (_: Exception) {}
+            overlayShowing = false
         }, 4000)
     }
 
     override fun onDestroy() {
-        porcupine?.stop()
-        porcupine?.delete()
-        porcupine = null
+        running = false
+        recognizer?.destroy()
+        recognizer = null
         super.onDestroy()
     }
 }
